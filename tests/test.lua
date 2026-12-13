@@ -51,6 +51,29 @@ fails(function() f:read{ dates = "x" } end, "unknown dates")
 fails(function() parquet.open("/nonexistent.parquet") end, "cannot open")
 fails(function() parquet.load("not parquet") end, "cannot read parquet")
 
+-- lua-xlsx shape: data[row].header, data[row][col], headers, helpers ----------
+eq(rows.nrows, 3); eq(rows.ncols, 9); eq(rows.headers[3], "name")
+eq(rows[1][3], "Ada"); eq(rows[1][1], 1); eq(rows[2][3], "Grace"); eq(rows[3][3], nil)
+eq(#rows[1], 9)
+eq(rows:cell(2, "name"), "Grace"); eq(rows:cell(2, 3), "Grace")
+eq(rows:col("name")[2], "Grace"); eq(rows:col(1)[3], 3); eq(rows:row(2).id, 2)
+local seen = 0
+for r in rows:rows() do seen = seen + 1 end
+eq(seen, 3)
+local n = 0
+for i, r in ipairs(rows) do n = n + r.id end
+eq(n, 6)
+local keys = 0
+for k in pairs(rows[1]) do eq(type(k), "string"); keys = keys + 1 end
+eq(keys, 9)
+local plain = rows:totable()
+eq(getmetatable(plain[1]), nil); eq(plain[1][1], nil); eq(plain[1].name, "Ada")
+eq(getmetatable(f:read{ plain = true }[1]), nil)
+eq(f:read{ columns = { "name", "id" } }[1][1], "Ada")      -- projection order = headers
+-- a read result can be written back (flat columns only), keeping column order
+local again = parquet.load(parquet.dump(rows, { columns = { "id", "name", "score" } }))
+eq(again.columns[2], "name"); eq(again:read()[2].name, "Grace")
+
 -- round trip ----------------------------------------------------------------
 local data = {
   { id = 1, name = "alpha", score = 1.5,  ok = true,  day = "2024-01-31", ts = "2024-01-31T13:30:00", raw = "\0\1\2" },
@@ -100,5 +123,22 @@ fails(function() parquet.dump({ { a = "2024-13-99x" } }, { schema = { a = "date"
 fails(function() parquet.dump({ { a = 1 } }, { compression = "lz99" }) end, "unknown compression")
 fails(function() parquet.dump({ { a = 1 } }, { schema = { a = "uuid" } }) end, "unknown type")
 fails(function() parquet.dump({}) end, "no columns")
+
+-- lua-xlsx interop (only when an xlsx module and fixture are given) ------------
+local xfix = arg[3]
+if xfix then
+  local xlsx = require("xlsx")
+  local wb = xlsx.open(xfix)
+  local d = wb:sheet("People", { headers = true, range = "A3:D6" })
+  -- sheet straight in, and via :totable() + headers
+  for _, src in ipairs{ d, d:totable() } do
+    local o = (src == d) and nil or { columns = d.headers }
+    local back = parquet.load(parquet.dump(src, o))
+    eq(back.nrows, #d); eq(back.columns[1], d.headers[1])
+    local br = back:read()
+    eq(br[1].Name, d[1].Name); eq(br[1][2], d[1][2])
+  end
+  fails(function() parquet.dump(wb:sheet("People")) end, "no headers")
+end
 
 print(("ok: %d assertions passed"):format(passed))

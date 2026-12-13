@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use mlua::{Lua, Result, Table, Value};
+use mlua::{Lua, ObjectLike, Result, Table, Value};
 use parquet::basic::{Compression, LogicalType, Repetition, TimeUnit, Type as P, ZstdLevel};
 use parquet::column::writer::ColumnWriter;
 use parquet::data_type::ByteArray;
@@ -70,11 +70,9 @@ fn infer(v: &Value, cur: Option<Kind>, col: &str) -> Result<Option<Kind>> {
         (None, k) => k,
         (Some(a), b) if a == b => a,
         (Some(Kind::Int), Kind::Double) | (Some(Kind::Double), Kind::Int) => Kind::Double,
-        (Some(a), b) => {
-            return Err(err(format!(
-                "column '{col}': mixed value types ({a:?} and {b:?}); set opts.schema to choose a type"
-            )))
-        }
+        (Some(a), b) => return Err(err(format!(
+            "column '{col}': mixed value types ({a:?} and {b:?}); set opts.schema to choose a type"
+        ))),
     }))
 }
 
@@ -84,7 +82,11 @@ fn parse_compression(s: Option<String>) -> Result<Compression> {
         Some("none") | Some("uncompressed") => Compression::UNCOMPRESSED,
         Some("gzip") => Compression::GZIP(Default::default()),
         Some("zstd") => Compression::ZSTD(ZstdLevel::default()),
-        Some(x) => return Err(err(format!("unknown compression '{x}' (snappy, gzip, zstd, none)"))),
+        Some(x) => {
+            return Err(err(format!(
+                "unknown compression '{x}' (snappy, gzip, zstd, none)"
+            )))
+        }
     })
 }
 
@@ -143,7 +145,10 @@ fn push(col: &mut Col, kind: Kind, v: &Value, name: &str, row: usize) -> Result<
         (Col::I64(c), Kind::Timestamp) => match v {
             Value::String(s) => {
                 let s = s.to_str().map_err(|_| bad("a timestamp string"))?;
-                c.push(parse_timestamp(&s).ok_or_else(|| bad("a timestamp like 2024-01-31T13:30:00"))?)
+                c.push(
+                    parse_timestamp(&s)
+                        .ok_or_else(|| bad("a timestamp like 2024-01-31T13:30:00"))?,
+                )
             }
             _ => c.push(as_i64(v).ok_or_else(|| bad("a timestamp string or epoch microseconds"))?),
         },
@@ -166,7 +171,9 @@ fn push(col: &mut Col, kind: Kind, v: &Value, name: &str, row: usize) -> Result<
             Value::String(s) => {
                 let b = s.as_bytes();
                 if std::str::from_utf8(&b).is_err() {
-                    return Err(bad("valid UTF-8 text (use schema type \"binary\" for raw bytes)"));
+                    return Err(bad(
+                        "valid UTF-8 text (use schema type \"binary\" for raw bytes)",
+                    ));
                 }
                 c.push(ByteArray::from(b.to_vec()))
             }
@@ -181,7 +188,31 @@ fn push(col: &mut Col, kind: Kind, v: &Value, name: &str, row: usize) -> Result<
     Ok(true)
 }
 
-fn encode(rows: &Table, opts: Option<Table>) -> Result<Vec<u8>> {
+/// Accepts a plain array of records, a `read()` result, or a lua-xlsx sheet (anything
+/// with `:totable()` and `.headers`).
+fn encode(src: &Value, opts: Option<Table>) -> Result<Vec<u8>> {
+    let (rows, headers): (Table, Option<Table>) = match src {
+        Value::Table(t) => (t.clone(), t.get::<Option<Table>>("headers")?),
+        Value::UserData(u) => {
+            let headers = u.get::<Option<Table>>("headers")?;
+            let has_cols = match &opts {
+                Some(o) => o.get::<Option<Table>>("columns")?.is_some(),
+                None => false,
+            };
+            if headers.is_none() && !has_cols {
+                return Err(err(
+                    "sheet has no headers: open it with { headers = true } or pass opts.columns",
+                ));
+            }
+            (u.call_method::<Table>("totable", ())?, headers)
+        }
+        other => {
+            return Err(err(format!(
+                "rows must be a table or sheet, got {}",
+                other.type_name()
+            )))
+        }
+    };
     let nrows = rows.raw_len();
 
     // Column order: opts.columns, else rows.headers, else sorted union of keys.
@@ -192,14 +223,17 @@ fn encode(rows: &Table, opts: Option<Table>) -> Result<Vec<u8>> {
         }
     }
     if names.is_none() {
-        if let Some(h) = rows.get::<Option<Table>>("headers")? {
+        if let Some(h) = headers {
             names = Some(h.sequence_values::<String>().collect::<Result<_>>()?);
         }
     }
     let rows_t: Vec<Table> = (1..=nrows)
         .map(|i| match rows.raw_get::<Value>(i)? {
             Value::Table(t) => Ok(t),
-            other => Err(err(format!("row {i} must be a table, got {}", other.type_name()))),
+            other => Err(err(format!(
+                "row {i} must be a table, got {}",
+                other.type_name()
+            ))),
         })
         .collect::<Result<_>>()?;
     let names = match names {
@@ -215,7 +249,9 @@ fn encode(rows: &Table, opts: Option<Table>) -> Result<Vec<u8>> {
         }
     };
     if names.is_empty() {
-        return Err(err("no columns to write (pass opts.columns for empty or array-style rows)"));
+        return Err(err(
+            "no columns to write (pass opts.columns for empty or array-style rows)",
+        ));
     }
 
     let overrides = match &opts {
@@ -244,7 +280,10 @@ fn encode(rows: &Table, opts: Option<Table>) -> Result<Vec<u8>> {
                 cur.unwrap_or(Kind::Str)
             }
         };
-        specs.push(Spec { name: n.clone(), kind });
+        specs.push(Spec {
+            name: n.clone(),
+            kind,
+        });
     }
 
     let comp = parse_compression(match &opts {
@@ -279,7 +318,13 @@ fn encode(rows: &Table, opts: Option<Table>) -> Result<Vec<u8>> {
             let mut d = Vec::with_capacity(chunk.len());
             for (i, r) in chunk.iter().enumerate() {
                 let v = r.get::<Value>(s.name.as_str())?;
-                d.push(i16::from(push(&mut col, s.kind, &v, &s.name, base + i + 1)?));
+                d.push(i16::from(push(
+                    &mut col,
+                    s.kind,
+                    &v,
+                    &s.name,
+                    base + i + 1,
+                )?));
             }
             cols.push(col);
             defs.push(d);
@@ -306,12 +351,12 @@ fn encode(rows: &Table, opts: Option<Table>) -> Result<Vec<u8>> {
 }
 
 /// parquet.dump(rows [, opts]) -> string
-pub fn dump(lua: &Lua, (rows, opts): (Table, Option<Table>)) -> Result<mlua::LuaString> {
+pub fn dump(lua: &Lua, (rows, opts): (Value, Option<Table>)) -> Result<mlua::LuaString> {
     lua.create_string(encode(&rows, opts)?)
 }
 
 /// parquet.write(path, rows [, opts])
-pub fn write(_: &Lua, (path, rows, opts): (String, Table, Option<Table>)) -> Result<()> {
+pub fn write(_: &Lua, (path, rows, opts): (String, Value, Option<Table>)) -> Result<()> {
     let bytes = encode(&rows, opts)?;
     std::fs::write(&path, bytes).map_err(|e| err(format!("cannot write '{path}': {e}")))
 }

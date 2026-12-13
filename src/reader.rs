@@ -51,11 +51,19 @@ struct ReadOpts {
     offset: usize,
     dates: Dates,
     columnar: bool,
+    plain: bool,
 }
 
 impl ReadOpts {
     fn parse(opts: Option<Table>) -> Result<Self> {
-        let mut o = ReadOpts { columns: None, limit: None, offset: 0, dates: Dates::Iso, columnar: false };
+        let mut o = ReadOpts {
+            columns: None,
+            limit: None,
+            offset: 0,
+            dates: Dates::Iso,
+            columnar: false,
+            plain: false,
+        };
         let Some(t) = opts else { return Ok(o) };
         if let Some(c) = t.get::<Option<Table>>("columns")? {
             o.columns = Some(c.sequence_values::<String>().collect::<Result<_>>()?);
@@ -63,10 +71,15 @@ impl ReadOpts {
         o.limit = t.get::<Option<usize>>("limit")?;
         o.offset = t.get::<Option<usize>>("offset")?.unwrap_or(0);
         o.columnar = t.get::<Option<bool>>("columnar")?.unwrap_or(false);
+        o.plain = t.get::<Option<bool>>("plain")?.unwrap_or(false);
         match t.get::<Option<String>>("dates")?.as_deref() {
             None | Some("iso") => {}
             Some("raw") => o.dates = Dates::Raw,
-            Some(x) => return Err(err(format!("unknown dates mode '{x}', expected \"iso\" or \"raw\""))),
+            Some(x) => {
+                return Err(err(format!(
+                    "unknown dates mode '{x}', expected \"iso\" or \"raw\""
+                )))
+            }
         }
         Ok(o)
     }
@@ -162,8 +175,14 @@ fn describe(lua: &Lua, t: &Arc<Type>) -> Result<Table> {
     o.set("name", t.name())?;
     let info = t.get_basic_info();
     if info.has_repetition() {
-        o.set("nullable", info.repetition() != parquet::basic::Repetition::REQUIRED)?;
-        o.set("repeated", info.repetition() == parquet::basic::Repetition::REPEATED)?;
+        o.set(
+            "nullable",
+            info.repetition() != parquet::basic::Repetition::REQUIRED,
+        )?;
+        o.set(
+            "repeated",
+            info.repetition() == parquet::basic::Repetition::REPEATED,
+        )?;
     }
     if let Some(l) = info.logical_type_ref() {
         o.set("logical", format!("{l:?}"))?;
@@ -221,7 +240,10 @@ impl ParquetFile {
 
         let out = lua.create_table()?;
         let cols: Vec<Table> = if o.columnar {
-            names.iter().map(|_| lua.create_table()).collect::<Result<_>>()?
+            names
+                .iter()
+                .map(|_| lua.create_table())
+                .collect::<Result<_>>()?
         } else {
             Vec::new()
         };
@@ -242,8 +264,16 @@ impl ParquetFile {
                 out.raw_set(name.as_str(), col)?;
             }
             out.raw_set("n", n)?;
+            return Ok(out);
         }
-        Ok(out)
+        if o.plain {
+            return Ok(out);
+        }
+        let wrap: mlua::Function = lua
+            .load(include_str!("frame.lua"))
+            .set_name("=parquet.frame")
+            .eval()?;
+        wrap.call((out, lua.create_sequence_from(names)?))
     }
 }
 
@@ -255,15 +285,28 @@ impl UserData for ParquetFile {
         f.add_field_method_get("created_by", |_, s| {
             Ok(s.meta().file_metadata().created_by().map(str::to_string))
         });
-        f.add_field_method_get("columns", |lua, s| lua.create_sequence_from(s.columns.iter().cloned()));
+        f.add_field_method_get("columns", |lua, s| {
+            lua.create_sequence_from(s.columns.iter().cloned())
+        });
     }
 
     fn add_methods<M: UserDataMethods<Self>>(m: &mut M) {
-        m.add_meta_method(MetaMethod::Len, |_, s, ()| Ok(s.meta().file_metadata().num_rows()));
-        m.add_method("columns", |lua, s, ()| lua.create_sequence_from(s.columns.iter().cloned()));
+        m.add_meta_method(MetaMethod::Len, |_, s, ()| {
+            Ok(s.meta().file_metadata().num_rows())
+        });
+        m.add_method("columns", |lua, s, ()| {
+            lua.create_sequence_from(s.columns.iter().cloned())
+        });
         m.add_method("schema", |lua, s, ()| {
             let out = lua.create_table()?;
-            for (i, f) in s.meta().file_metadata().schema().get_fields().iter().enumerate() {
+            for (i, f) in s
+                .meta()
+                .file_metadata()
+                .schema()
+                .get_fields()
+                .iter()
+                .enumerate()
+            {
                 out.raw_set(i + 1, describe(lua, f)?)?;
             }
             Ok(out)

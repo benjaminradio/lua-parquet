@@ -21,12 +21,35 @@ local rows = f:read()
 print(rows[1].name, rows[2].joined)                   -- Ada nil
 ```
 
-With lua-xlsx, `sheet:totable()` produces exactly the rows `write` wants:
+## Working with lua-xlsx (and other tools)
+
+The libraries are standalone; they just agree on a shape. `f:read()` returns the same
+kind of object as a lua-xlsx sheet opened with `headers = true`:
 
 ```lua
-local d = xlsx.open("report.xlsx"):sheet("Sales", { headers = true, range = "A3:" })
-parquet.write("sales.parquet", d:totable(), { columns = d.headers })
+local data = parquet.open("sales.parquet"):read()
+data[1].Region, data[1][2]      -- by header or by column number
+data.headers, data.nrows, data.ncols
+data:col("Amount"), data:row(3), data:cell(3, "Amount")
+data:totable()                  -- plain rows keyed by header (what Lus queries expect)
+for row in data:rows() do ... end
 ```
+
+`write`/`dump` take a plain array of records, a `read()` result, or an xlsx sheet directly
+(anything with `:totable()` and `.headers`), so conversion in either direction is one call:
+
+```lua
+local sheet = xlsx.open("report.xlsx"):sheet("Sales", { headers = true, range = "A3:" })
+parquet.write("sales.parquet", sheet)                       -- xlsx -> parquet
+
+local rows = parquet.open("sales.parquet"):read()
+parquet.write("copy.parquet", rows, { compression = "zstd" })  -- parquet -> parquet
+```
+
+Pass `{ plain = true }` to `read` for bare row tables (no metatables, fastest).
+The test suite checks this against a real lua-xlsx build when run as
+`lua tests/test.lua "./target/release/lib?.so" tests/fixtures/sample.parquet path/to/sample.xlsx`
+(with `xlsx.so` on `package.cpath`).
 
 ## Install / build
 
@@ -53,10 +76,10 @@ local f = parquet.load(bytes)      -- from a string in memory
 | `f.columns` / `f:columns()` | top-level column names, in file order |
 | `f:schema()` | array of `{name=, type=, logical=, nullable=, fields=}` (`fields` for nested groups) |
 | `f:metadata()` | the file's key/value metadata as a table |
-| `f:read([opts])` | array of rows, each a table keyed by column name; nulls are absent |
+| `f:read([opts])` | a lua-xlsx-style data object: `data[row].column`, `data[row][n]`, `data.headers`; nulls are absent |
 
 `read` options: `columns` (projection, `{"id","name"}`), `offset`, `limit`,
-`dates` (`"iso"` default, or `"raw"` for day / epoch numbers), `columnar = true`
+`plain` (bare row tables), `dates` (`"iso"` default, or `"raw"` for day / epoch numbers), `columnar = true`
 (returns `{ name = {values…}, n = rowcount }` instead of rows; nulls leave holes, use `n`).
 
 ### Values
@@ -82,7 +105,7 @@ parquet.write(path, rows [, opts])
 local bytes = parquet.dump(rows [, opts])
 ```
 
-`rows` is an array of records. Column order is `opts.columns`, else `rows.headers`,
+`rows` is an array of records, a `read()` result, or a lua-xlsx sheet. Column order is `opts.columns`, else `rows.headers`,
 else the sorted union of keys (Lua tables have no stable key order, so pass `columns`
 when order matters). All columns are written nullable; `nil` is null.
 
