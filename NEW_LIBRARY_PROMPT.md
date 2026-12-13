@@ -1,0 +1,83 @@
+# Prompt: scaffold a new library in the lua-xlsx ecosystem
+
+Copy everything below the line into a new session. Fill in the `<…>` fields.
+
+---
+
+I want to create a new standalone native Lua library, `lua-<NAME>`, that **<one sentence: what format/tool it wraps and whether it reads, writes, or both>**. It belongs to a family of independent libraries (lua-xlsx, lua-parquet, lua-rpa, …). They share conventions but do **not** depend on each other; each is usable alone.
+
+Reference implementations: clone `benjaminradio/lua-xlsx` (read-only, the original framework) and `benjaminradio/lua-parquet` (read + write, the most complete example of the conventions below) and copy their structure rather than inventing your own. Read their README, `Cargo.toml`, `src/lib.rs`, `.github/workflows/*.yml` and `tests/test.lua` first.
+
+## 1. Stack and layout
+
+- Rust cdylib exposing an ordinary Lua C module through `mlua` (0.12.x, `features = ["module"]`) plus the best-fit Rust crate for the format. Works with stock Lua and Lus; no Lua-version-specific code.
+- Lua version chosen by Cargo feature, exactly one enabled: `lua51 … lua55`, default `lua54`. No vendored Lua.
+- Layout:
+  ```
+  Cargo.toml  Cargo.lock  LICENSE (MIT)  README.md  .gitignore (target/)
+  src/lib.rs        module entry: #[mlua::lua_module(name = "<NAME>")], _VERSION, constructors
+  src/<topic>.rs    one file per concern (reader, writer, convert, refs…)
+  src/*.lua         optional Lua prelude via include_str! (see §3)
+  tests/test.lua    plain-Lua test script, no framework
+  tests/fixtures/   fixtures produced by an INDEPENDENT tool, plus make_fixture.py to regenerate
+  .github/workflows/ci.yml, release.yml
+  ```
+- `[lib] name = "<NAME>"` (so the artifact is `lib<NAME>.so` / `<NAME>.dll` and `require("<NAME>")` works) and package name `lua-<NAME>`.
+- Release profile: `opt-level=3, lto=true, codegen-units=1, strip=true, panic="abort"`.
+- Check feature flags of heavy crates for compile errors early (e.g. the `parquet` crate needs an explicit `flate2-rust_backend`). Prefer pure-Rust backends so Windows/Linux builds need no system libraries.
+
+## 2. API conventions (the "ecosystem contract")
+
+- Entry points: `<NAME>.open(path [, opts])` and `<NAME>.load(bytes [, opts])` for readers; `<NAME>.write(path, data [, opts])` and `<NAME>.dump(data [, opts])` (returns a string) for writers. `_VERSION` string on the module.
+- Tabular data is the shared currency. Anything that yields rows returns a **data object** with:
+  - `data[row].header` and `data[row][col_n]` (1-based), `#data` = row count
+  - `data.headers`, `data.nrows`, `data.ncols`
+  - `data:totable()` (plain rows keyed by header, no metatables; the shape Lus queries and `tocsv` accept), `data:col(name|n)`, `data:row(i)`, `data:value(row, name|n)`, `data:rows()` iterator
+  - `ipairs`/`pairs` work; `pairs(row)` yields non-null cells keyed by header
+  - empty/null cells are `nil`, never a sentinel
+  - option `plain = true` returns bare row tables
+  Use the word **value/field**, not "cell", for tabular (non-spreadsheet) data.
+- Writers accept: a plain array of records, another library's data object, or userdata exposing `:totable()` + `.headers` (duck typing; never `require` a sibling library). Column order = `opts.columns`, else `data.headers`, else sorted keys. Error clearly when headers are missing.
+- Dates and times become ISO strings (`"2024-01-31"`, `"2024-01-31T13:30:00"`), with `dates = "raw"` for numeric. Integers are Lua integers when whole. Decide and document every type mapping in a table.
+- Errors are raised as Lua errors with specific, actionable messages (`cannot open 'x': …`, `no column named 'y'`, `mixed value types …; set opts.schema`). Never panic; validate before indexing.
+- Options are plain tables with string keys; reject unknown enum values with a message listing the valid ones.
+- Userdata fields/methods use mlua `UserData`; `#obj` via `MetaMethod::Len`.
+
+## 3. Implementation notes learned so far
+
+- Put cross-version-sensitive code behind `#[allow(clippy::unnecessary_cast)]` (mlua `Integer` isn't `i64` on every Lua flavour).
+- Use a small embedded Lua prelude (`include_str!`) for the data-object metatable: it is portable across 5.1–5.5, avoids duplicating logic in Rust, and keeps rows header-keyed with a shared `__index` that maps column numbers to headers.
+- Keep conversion helpers (dates, refs) in their own module with unit-testable pure functions.
+- Whole-file in-memory I/O is acceptable for v0.1; say so in the README limitations.
+
+## 4. Tests
+
+- `lua tests/test.lua "<cpath-pattern>" [fixture] [interop-fixture]`, a tiny `eq`/`fails` helper, final line `ok: N assertions passed`.
+- Cover: helpers, happy paths, every type mapping, null handling, options, error messages (`fails(fn, "substring")`), and round trips for writers.
+- Fixtures come from a different producer than the code under test (pyarrow, Excel, openpyxl, …), regenerated by `tests/make_fixture.py`.
+- Interop test with sibling libraries is **optional** and only runs when a fixture path argument is supplied, so CI never depends on them. Verify it locally by building the sibling repo and putting its `.so` on `LUA_CPATH`.
+- Gates before every commit: `cargo build --release`, `cargo clippy --release -- -D warnings`, `cargo fmt`, the Lua test script.
+
+## 5. CI / release
+
+- Copy `ci.yml` (test on Lua 5.3 + 5.4 via apt, clippy job, Windows build job) and `release.yml` (tag `v*` builds Linux x64 + Windows x64/x86 for Lua 5.1–5.5, packages `<NAME>.so|dll` + README + LICENSE, checksums, GitHub release). Replace `xlsx` with the new name everywhere, including archive names `lua-<NAME>-lua5.X-<os>-<arch>`.
+- Do not claim platforms/versions are tested that CI doesn't execute; say so in the README.
+
+## 6. README structure
+
+Title + one-paragraph pitch (Rust + mlua + <crate>, who it's for, "ordinary Lua C module"); a 10-line usage example; Install/Build (releases table, `cargo build` incantations, running tests); Reading; Writing; Values (type-mapping table); "Working with lua-xlsx (and other tools)" showing the shared data shape and one conversion each way; Limitations (honest, specific, including what is untested).
+
+## 7. Process
+
+- Develop on the branch the session names; commit in small logical steps with clear messages; push; **do not open a pull request unless I ask**.
+- Report what was actually run and what wasn't. If something is untested, say so.
+- Start by listing the proposed public API (function names, option names, type-mapping table) in a short message for my approval, then scaffold, build, test, and push.
+
+## This library
+
+- Name: `lua-<NAME>`
+- Wraps: `<format / tool / Rust crate>`
+- Reads / writes / both: `<…>`
+- Key data shapes (rows? documents? streams?): `<…>`
+- Special requirements (auth, network, streaming, large files): `<…>`
+- Sibling interop I care about: `<e.g. xlsx sheet → this format>`
