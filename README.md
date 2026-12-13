@@ -30,7 +30,7 @@ kind of object as a lua-xlsx sheet opened with `headers = true`:
 local data = parquet.open("sales.parquet"):read()
 data[1].Region, data[1][2]      -- by header or by column number
 data.headers, data.nrows, data.ncols
-data:col("Amount"), data:row(3), data:cell(3, "Amount")
+data:col("Amount"), data:row(3), data:value(3, "Amount")
 data:totable()                  -- plain rows keyed by header (what Lus queries expect)
 for row in data:rows() do ... end
 ```

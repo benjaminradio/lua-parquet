@@ -1,6 +1,6 @@
 -- Wraps rows read from Parquet in the same shape lua-xlsx sheets have:
 --   data[row].header   data[row][col_n]   data.headers   data.nrows / data.ncols
---   data:totable()  data:col(name|n)  data:row(i)  data:cell(row, col)  data:rows()
+--   data:totable()  data:col(name|n)  data:row(i)  data:value(row, col)  data:rows()
 -- `rows` is an array of tables keyed by header; nulls are absent.
 local Frame = {}
 Frame.__index = Frame
@@ -25,7 +25,7 @@ end
 
 function Frame:row(i) return self[i] end
 
-function Frame:cell(i, which)
+function Frame:value(i, which)
   local r = self[i]
   if r == nil then return nil end
   return r[which]

@@ -55,7 +55,7 @@ fails(function() parquet.load("not parquet") end, "cannot read parquet")
 eq(rows.nrows, 3); eq(rows.ncols, 9); eq(rows.headers[3], "name")
 eq(rows[1][3], "Ada"); eq(rows[1][1], 1); eq(rows[2][3], "Grace"); eq(rows[3][3], nil)
 eq(#rows[1], 9)
-eq(rows:cell(2, "name"), "Grace"); eq(rows:cell(2, 3), "Grace")
+eq(rows:value(2, "name"), "Grace"); eq(rows:value(2, 3), "Grace")
 eq(rows:col("name")[2], "Grace"); eq(rows:col(1)[3], 3); eq(rows:row(2).id, 2)
 local seen = 0
 for r in rows:rows() do seen = seen + 1 end
